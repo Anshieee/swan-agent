@@ -122,7 +122,7 @@ Penyebab `WARN` yang umum:
   gelombang (surf zone, `QB` >= 0.05) sehingga `Hs` mengikuti kedalaman lokal.
 - `resolution:<spc>`: lebih dari 25% energi (`m0`) suatu titik berada di ekor frekuensi tinggi
   diagnostik SWAN yang tidak dipropagasikan.
-- `nest_boundary`: perbedaan median `Hs` antara grid induk dan grid bersarang (nested grid) 10% atau lebih;
+- `nest_boundary`: perbedaan median `Hs` antara grid induk dan grid bersarang (nested grid) lebih dari 10%;
   `FAIL` bila 90% atau lebih.
 
 Pemeriksaan lain, toleransi, dan cara mengatasi `FAIL` dijelaskan di
