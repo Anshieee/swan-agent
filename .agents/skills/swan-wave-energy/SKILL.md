@@ -104,6 +104,14 @@ per output point), `points/<NAME>/` (the full statistics of the transferred seri
 point), `power_map_year_*.png`, `power_map_seasons_*.png`, `power_map_months_*.png` and the
 maps as `power_maps_*.npz` (keys `year`, `DJF`..`SON`, `Jan`..`Dec`).
 
+Read the notes below the table and the matching fields of `energy_maps.json`, and report them:
+- `dry_points`: the point is dry on the SWAN grid in every state and has no results. Move it to
+  deeper water or use a finer grid.
+- `points.<NAME>.hours_without_waves`: a wet point that no waves reach in these hours (sheltered).
+  They count as zero power and Hs, as in the maps; mean Te covers the other hours.
+- `points.<NAME>.dropped_hours`: dry in some states only. Those hours are left out, so mean power,
+  P / offshore and annual energy are too high as whole-year values: say so.
+
 ## Reporting
 
 - Give mean power in kW/m with the record years and the ERA5 cell; give annual energy in
@@ -115,7 +123,8 @@ maps as `power_maps_*.npz` (keys `year`, `DJF`..`SON`, `Jan`..`Dec`).
   they miss wind growth inside the domain and tide. Say so.
 - For a site report, populate Section 9 of the `swan-site-report` template and preserve
   `"standards_meta"` (`iec_class`, `datum`, `not_assessed`) from `energy.json` and
-  `energy_maps.json`.
+  `energy_maps.json`. The nearshore datum is the template's `datum` key (`unspecified` without it):
+  name it in the template when you know it.
 
 ## Wave energy converter yield
 

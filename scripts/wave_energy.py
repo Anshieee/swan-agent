@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -50,6 +51,9 @@ def _load(folders, lon, lat):
 
 def offshore(a):
     out = Path(a.out); res_dir = out / "offshore"
+    if a.template:                  # a bad point name must not cost the SWAN runs before maps sees it
+        tmpl = yaml.safe_load(open(a.template, encoding="utf-8-sig"))
+        check_point_names(_request_point_names(tmpl))
     t, x, (clat, clon) = _load(a.record, a.lon, a.lat)
     print(f"ERA5 cell {clat:.2f}N {clon:.2f}E: {len(t)} samples {str(t[0])[:10]} to {str(t[-1])[:10]}, "
           f"variables {', '.join(x)}")
@@ -69,7 +73,6 @@ def offshore(a):
     p = EN.power(hs, te)
     sel = EN.select_states(hs, te, dr, p, coverage=a.coverage, max_states=a.max_states)
     states = sel["states"]
-    tmpl = yaml.safe_load(open(a.template, encoding="utf-8-sig"))
     sides = (tmpl.get("waves") or {}).get("sides", "auto")
     reqs = []
     for k, s in enumerate(states):
@@ -119,11 +122,64 @@ def _grids(run_dir: Path):
     return out
 
 
+_WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", *(f"{d}{i}" for d in ("COM", "LPT") for i in range(1, 10))}
+
+
+def check_point_names(lists):
+    """The results of a point go to points/<name>: stop unless every name is a folder of its own
+    there. ``lists``: one list of names per set of output points (grid)."""
+    seen = {}
+    for names in lists:
+        here = set()
+        for nm in map(str, names):
+            why = None
+            if not nm.strip() or nm in (".", ".."):
+                why = "is not a folder name"
+            elif any(c in '<>:"/\\|?*' or c < " " for c in nm):
+                why = 'has a control character or one of < > : " / \\ | ? *'
+            elif nm[-1] in ". ":
+                why = "ends in a dot or a blank, which Windows drops"
+            elif nm.upper() in _WINDOWS_DEVICES:
+                why = "is a Windows device name"
+            elif nm.lower() in here or seen.setdefault(nm.lower(), nm) != nm:
+                why = "gives the same folder as another point (Windows ignores upper and lower case)"
+            if why:
+                raise SystemExit(f"point name {nm!r} {why}; rename the point in the request")
+            here.add(nm.lower())
+
+
+def _request_point_names(req: dict):
+    """The point names of a request and of its nests, as written there."""
+    pts = req.get("points") or []
+    if pts:
+        yield [p.get("name", f"P{i + 1}") for i, p in enumerate(pts)]
+    for nest in req.get("nests") or []:
+        yield from _request_point_names(nest)
+
+
+def _remove_point_folder(points: Path, name: str):
+    """Delete points/<name> only when it is a real folder directly in ``points``: no link or junction."""
+    d = points / name
+    if d.is_dir() and not d.is_symlink() and d.resolve() == points.resolve() / d.name:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def maps(a):
-    runs = Path(a.runs); out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    runs = Path(a.runs); out = Path(a.out)
     meta = json.loads((runs / "states.json").read_text(encoding="utf-8"))
     rec = np.load(runs / "states.npz")
     states = meta["states"]
+    from swanagent.standards import request_datum, standards_meta
+    # every state request carries the template's datum keys
+    request = runs / f"{states[0]['name']}.yaml"
+    named = []                      # every list of point names, checked before anything is written
+    try:
+        req = yaml.safe_load(request.read_text(encoding="utf-8-sig"))
+        datum_args = request_datum(req)
+        named += _request_point_names(req)
+    except FileNotFoundError:
+        print(f"{request.name} is missing: vertical datum left unspecified")
+        datum_args = {}
     ok_states, fields, pts = [], {}, {}
     for k, s in enumerate(states):
         rd = Path(a.out_runs or runs / "out") / s["name"]
@@ -143,10 +199,15 @@ def maps(a):
                 except KeyError:
                     pass
             for pdat in run.points:
+                named.append(pdat.names)
                 pw = EN.power_from_table(pdat.var)[0]
                 for j, nm in enumerate(pdat.names):
                     d = pts.setdefault(nm, {"xy": pdat.xy[j].tolist(), "depth": float(pdat.var["DEP"][0, j]),
-                                            "p": {}, "hs": {}, "te": {}, "dir": {}})
+                                            "wet": {}, "p": {}, "hs": {}, "te": {}, "dir": {}})
+                    dep = float(pdat.var["DEP"][0, j])
+                    d["wet"][k] = dep > 0 and bool(np.isfinite(pdat.var["HS"][0, j]))     # NaN: dry
+                    if d["wet"][k] and not np.isfinite(d["depth"]):
+                        d["depth"] = dep
                     d["p"][k] = float(pw[j]); d["hs"][k] = float(pdat.var["HS"][0, j])
                     d["te"][k] = float(pdat.var["TMM10"][0, j])
                     if "DIR" in pdat.var:
@@ -154,6 +215,8 @@ def maps(a):
         ok_states.append(k)
     if not ok_states:
         raise SystemExit("no finished state runs")
+    check_point_names(named)
+    out.mkdir(parents=True, exist_ok=True)
     missing = [s["name"] for k, s in enumerate(states) if k not in ok_states]
     # samples of a missing state go to the nearest finished one
     assign = rec["assign"].copy()
@@ -189,6 +252,8 @@ def maps(a):
     lines = ["| Point | depth (m) | mean P (kW/m) | P / offshore | DJF | MAM | JJA | SON | annual energy (MWh/m) |",
              "|---|---|---|---|---|---|---|---|---|"]
     off_mean = float(np.mean(p_off))
+    step_h = float(np.median(np.diff(t).astype(float)))
+    summary["dry_points"], notes = {}, []
     for nm, d in pts.items():
         ks = np.array(sorted(d["p"]))
         if not set(np.unique(assign)) <= set(ks.tolist()):
@@ -198,11 +263,31 @@ def maps(a):
             kp[k] = d["p"][k] / p_off_state[k] if np.isfinite(d["p"][k]) else 0.0
             kh[k] = d["hs"][k] / states[k]["hs"] if d["hs"][k] > 0 else 0.0
             kt[k] = d["te"][k] / states[k]["te"] if d["te"][k] > 0 else 0.0
+        wet = np.array([d["wet"].get(k, False) for k in range(len(states))])
         pp = kp[assign] * p_off
         hh = kh[assign] * rec["hs"]; tt = kt[assign] * rec["te"]
-        dry = (hh <= 0) | (tt <= 0)
-        tt = np.where(dry, np.nan, tt)
-        res = EN.analyse(t, hh, te=tt, depth=d["depth"], site=nm, p=np.where(dry, 0.0, pp))
+        # dry by depth: left out. Wet, but the state sends no waves here: zero, as in the maps
+        dry = ~wet[assign]
+        calm = ~dry & ((hh <= 0) | (tt <= 0))
+        hh = np.where(dry, np.nan, np.where(calm, 0.0, hh))
+        tt = np.where(dry | calm, np.nan, tt)
+        pp = np.where(dry | calm, 0.0, pp)
+        dropped = float(dry.sum()) * step_h
+        no_waves = float(calm.sum()) * step_h
+        if dry.all():
+            _remove_point_folder(out / "points", nm)                     # an earlier run's results
+            summary["dry_points"][nm] = {"xy": d["xy"], "dropped_hours": dropped}
+            notes.append(f"Point {nm}: dry in every sea state, so it has no point results "
+                         "(move it to deeper water or use a finer grid).")
+            continue
+        if dropped:
+            notes.append(f"Point {nm}: dry in {dropped:g} of {len(t) * step_h:g} record hours; they are left out "
+                         "of its statistics, so its mean power, P / offshore and annual energy are too high as "
+                         "whole-year values.")
+        if no_waves:
+            notes.append(f"Point {nm}: no waves reach it in {no_waves:g} of {len(t) * step_h:g} record hours; they "
+                         "count as zero power and zero Hs (mean Te uses the other hours).")
+        res = EN.analyse(t, hh, te=tt, depth=d["depth"], site=nm, p=pp, datum_args=datum_args)
         res["xy"] = d["xy"]
         EN.write_outputs(res, out / "points" / nm, plots=not a.no_plot)
         # per-state transfer and the transferred series, for scripts/operations.py nearshore
@@ -214,16 +299,18 @@ def maps(a):
                             state_te=np.array([s["te"] for s in states]),
                             state_dir=np.array([s["dir"] for s in states]),
                             kh=kh, kt=kt, near_dir=kd, ran=np.isin(np.arange(len(states)), ks), depth=d["depth"],
-                            time=t, hs=np.where(dry, np.nan, hh), te=tt, dir=kd[assign], dry=dry)
+                            state_dry=np.isin(np.arange(len(states)), ks) & ~wet,
+                            time=t, hs=hh, te=tt, dir=kd[assign], dry=dry)
         summary["points"][nm] = {k: res[k] for k in ("mean_power_kw", "median_power_kw", "p90_kw",
                                                     "annual_energy_mwh_per_m", "seasonal_mean_kw",
                                                     "mean_hs", "mean_te", "cov_annual")}
         summary["points"][nm]["depth_m"] = d["depth"]; summary["points"][nm]["xy"] = d["xy"]
+        summary["points"][nm]["dropped_hours"] = dropped
+        summary["points"][nm]["hours_without_waves"] = no_waves
         sm = res["seasonal_mean_kw"]
         lines.append(f"| {nm} | {d['depth']:.0f} | {res['mean_power_kw']:.1f} | {res['mean_power_kw'] / off_mean:.2f} | "
                      f"{sm['DJF']:.1f} | {sm['MAM']:.1f} | {sm['JJA']:.1f} | {sm['SON']:.1f} | "
                      f"{res['annual_energy_mwh_per_m']:.0f} |")
-    from swanagent.standards import standards_meta
     summary["offshore_mean_kw"] = off_mean
     na = ["tide_and_currents", "directionally_resolved_power_J_theta_max", "wec_aep"]
     if not meta.get("wind"):
@@ -231,7 +318,7 @@ def maps(a):
     summary["standards_meta"] = standards_meta(
         workflow="wave_energy_nearshore",
         standards=["IEC TS 62600-101 Cl. 5, 7.4, 9, 10"],
-        datum="bathymetry MSL",
+        **datum_args,
         iec_class="Class 1 (Reconnaissance)",
         not_assessed=na,
         caveats=["Stationary SWAN sea states represent transformed offshore energy; no local wind unless --wind set"],
@@ -241,6 +328,8 @@ def maps(a):
           f"{len(ok_states)} of {len(states)} SWAN sea states run ({100 * meta['coverage']:.1f}% of the offshore "
           f"energy in the kept bins; every record sample is mapped to its nearest state). Offshore ERA5 mean "
           f"{off_mean:.1f} kW/m over {meta['record'][0][:10]} to {meta['record'][1][:10]}.", "", *lines]
+    for note in notes:
+        md += ["", note]
     if missing:
         md += ["", f"Missing state runs (their samples went to the nearest state): {', '.join(missing)}"]
     (out / "energy_points.md").write_text("\n".join(md) + "\n", encoding="utf-8")
@@ -367,7 +456,6 @@ def main(argv=None):
         from swanagent import style
         style.use(a.style)
     if a.cmd == "offshore":
-        Path(a.out).mkdir(parents=True, exist_ok=True)
         return offshore(a)
     if a.cmd == "yield":
         return yield_cmd(a)
