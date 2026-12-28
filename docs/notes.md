@@ -70,6 +70,13 @@ When a workflow changes, update its page in [`docs/kb/`](kb/README.md) (enforced
 Short dated log so Claude and Antigravity stay in sync across sessions.
 `CLAUDE.md` imports `AGENTS.md` and points Claude here automatically.
 
+- **2026-12-26 (Claude, branch `feature/openmeteo-record`)**: `fetch openmeteo-record`
+  (`src/swanagent/openmeteo.py`) writes `era5_<year>.npz` records from Open-Meteo (CC BY 4.0,
+  attribution "Weather data by Open-Meteo.com"; free API non-commercial only, 10,000 calls a
+  day, 5,000 an hour, 600 a minute; `tp` missing after 18 November 2024). Against ARCO-ERA5 at
+  Sumba (40 hours): Hs within 0.01 m, Te and Tp within 0.03 s, direction within 0.5 degrees,
+  wind within 0.53 m/s (measured with Open-Meteo's default wind
+  cell, before the code used `cell_selection=sea`). Details in [`forcing.md`](kb/forcing.md).
 - **2026-12-25 (Claude, branch `feat/convert`, issue #148)**: new command `swanagent convert RUNDIR
   --to netcdf,geotiff,gpkg,xlsx [--epsg CODE]` (`src/swanagent/convert.py`, page
   `docs/kb/convert.md`, optional extra `convert`). One reader, one small writer per format, each
