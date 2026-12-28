@@ -3,10 +3,10 @@ workflow: coastal-structures
 title: Coastal structures, diffraction, wave setup and harbour bathymetry edits
 skills: [swan-wave-model, swan-validate]
 modules: [src/swanagent/bathyedit.py, src/swancheck/coastal.py, src/swanagent/port.py]
-scripts: [scripts/validate_coastal.py, scripts/compare_obstacles.py, scripts/port_design.py]
+scripts: [scripts/validate_coastal.py, scripts/check_setup_openmp.py, scripts/compare_obstacles.py, scripts/port_design.py]
 tests: [tests/test_coastal.py, tests/test_obstacles_trans.py, tests/test_bathyedit.py, tests/test_port.py, tests/test_compare_scripts.py]
 related: [swan-runs, forcing, validation, coastal-impact]
-verified: 2026-12-22 obstacle check on meshes
+verified: 2026-12-28 SETUP triad selection
 ---
 
 # Coastal structures, diffraction, wave setup and harbour bathymetry edits
@@ -127,7 +127,9 @@ All edits are engineering adjustments with no literature formula; every edit is 
 - **`NUM STAT` requires `STOPC`:** SWAN 41.51 rejects `NUM STAT 50 0.01` ("Illegal keyword: STAT"); `swangen` writes `NUM STOPC STAT 50 0.01`. Guarded by `tests/test_coastal.py::test_generator_stat_needs_stopc`.
 - **`OBSTACLE` option order:** SWAN 41.51AB requires `TRANS1D|TRANS2D` -> `REFL` -> `FREEBOARD` -> `LINE` (putting `REFL` before `TRANS1D` fails). `Generator.obstacle` enforces this order and wraps lines at 160 chars (`&`). Guarded by `tests/test_obstacles_trans.py::test_swangen_trans1d_direct_wrapping_and_order`.
 - **`FREEBOARD` with `TRANS1D`/`TRANS2D`:** SWAN warns because freeboard modifiers only apply to constant transmission; `swangen` emits a generator warning. Guarded by `tests/test_obstacles_trans.py::test_swangen_obstacle_validation_and_freeboard_warning`.
-- **`SETUP` on spherical grids and MPI:** SWAN 41.51 does not compute setup correctly on lon/lat grids and flags it as an error (level 2: "setup will not be compute correctly with spherical coordinates"), so with the default `SET MAXERR 1` it does not start the computation (checked with SWAN 41.51AB); so `request.py` refuses `setup` with `coordinates: spherical` (`tests/test_coastal.py::test_setup_request`). Contrary to the manual's parallel caveat, SWAN 41.51 source only refuses `SETUP` under MPI; OpenMP gave identical setup to serial on the 1:50 beach test.
+- **`SETUP` on spherical grids and MPI:** SWAN 41.51 does not compute setup correctly on lon/lat grids and flags it as an error (level 2: "setup will not be compute correctly with spherical coordinates"), so with the default `SET MAXERR 1` it does not start the computation (checked with SWAN 41.51AB); so `request.py` refuses `setup` with `coordinates: spherical` (`tests/test_coastal.py::test_setup_request`).
+- **`SETUP` on several OpenMP threads:** the manual says set-up is not supported in parallel runs (MPI or OpenMP), but the 41.51 source only refuses it under MPI, and computes set-up on one thread while the others wait. Checked 2026-12-25 with `scripts/check_setup_openmp.py`: no difference on 2, 3, 4 and 8 threads (table below), so runs keep their threads and the report carries a note (`swan_runner.setup_threads_note`). `--threads 1` stays within the manual.
+- **`SETUP` with `TRIAD`:** SWAN 41.51 DCTA [@booij2009distributed] stores NaN factors at dry points before setup. Flooding can spread NaN even on one thread (`accuracy`, `nan_output`). Requests with setup and triads on use `TRIAD LTA` [@eldeberky1996nonlinear] unless a method is specified. Explicit DCTA gets a warning.
 - **Obstacles past grid edge or shorter than one cell:** SWAN ignores reflection at the grid edge and may miss obstacles shorter than one cell; `_coastal` logs warnings for both.
 
 ## Checks and validation
@@ -143,11 +145,20 @@ Full synthetic validation (`python scripts/validate_coastal.py -o runs/coastal`,
 | `diffraction` (tip, $T_p = 8$ s, spread 10°, 10 m cells) | Fresnel + JONSWAP | RMSE 0.026, 0.014, 0.011 at $3L, 6L, 9L$ (no `DIFFRAC`: 0.068, 0.062, 0.053) | 0.10 | PASS |
 | `setup` (1:50 beach, $H_s = 1.5$ m, $T_p = 8$ s) | 1D Battjes–Janssen + momentum | $H_s$ within 3.3%; setup at $h = 0.5$ m: 0.111 vs 0.110 m; setdown -0.010 vs -0.014 m | 10% $H_s$, 20% setup | PASS |
 
+`SETUP` on one thread against 2, 3, 4 and 8 (2 runs each; official SWAN 41.51AB Linux build, also against our own serial gfortran 13 build; 4-core Linux, 2026-12-25). Hs, Tm01, Tm02, peak period, direction, depth and setup at every grid point, and the full spectra in the hotfile. The official Windows and Apple-silicon macOS builds also gave identical results on 2 and 4 threads (beach and storm, GitHub runners):
+
+| Case | Setup range (m) | Largest difference |
+|---|---|---|
+| 1:50 beach | -0.012 to 0.185 | 0 |
+| Bars, rip channels, shoal, island; oblique waves, wind | -0.018 to 0.163 | 0 |
+| Same coast, 6 h storm with a moving water level | -0.024 to 0.232 | 0 |
+| Same coast, breakwater and diffraction | -0.012 to 0.170 | 0 |
+
 ## Limitations and open issues
 
 - **Phase-averaged diffraction limits:** SWAN's phase-decoupled diffraction does not resolve harbour resonance, standing-wave patterns in front of reflectors, or diffraction through very narrow mouths (~30 m); treat inner-basin $H_s$ as indicative [@holthuijsen2003phase].
 - **Quarter-cell nudging skipped on curvilinear grids:** `_off_grid_lines` returns the line unchanged when `g.is_curvilinear` is true; check obstacle placement manually on curvilinear grids.
-- **Setup unavailable on spherical grids and MPI builds:** open-coast Cartesian runs only.
+- **Setup unavailable on spherical grids and MPI builds:** open-coast Cartesian runs only. Threads were not compared on Intel Macs or on curvilinear grids.
 - **Engineering heuristics in `bathyedit.py`:** `LAND_ELEV = 3.0` m, `min_depth = 0.5` m, `slope = 0.02`, and the 2.5-cell `fill` ring are arbitrary heuristics, not surveyed bathymetry.
 - **Guessed inputs in typical runs:** breakwater crest elevations, reflection coefficients, and un-surveyed basin depths (e.g. silted harbours) are often guesses; `_typical_depth` falls back to 10.0 m if bathymetry sampling fails.
 
@@ -158,6 +169,8 @@ Full synthetic validation (`python scripts/validate_coastal.py -o runs/coastal`,
 - **Directional spreading already fills part of the shadow:** even without `DIFFRACTION`, spreading carries energy behind a breakwater tip, but `DIFFRACTION` with smoothing is needed to avoid ragged shadow edges.
 
 ## Decisions
+
+- `2026-12-28 (Codex)`: Select LTA per setup grid to avoid NaN. Nearshore Hs, mean periods and setup can change even on a bed that stays wet.
 
 - `2026-12-22 (Claude)`: `compare_obstacles.py` maps the storm peak; it mapped the first output hour next to a table of the peak, and took each run's own peak hour. Redo such figures of time-varying runs.
 - `2026-12-22 (Claude)`: `agitation` takes the offshore wave of a run folder from its `request.yaml` and stops when there is none; it assumed 1 m, 10 s, 0 deg, so $K_d$ was the local $H_s$. Recompute $K_d$ tables made from run folders before this date. `crest_design.json` is no longer overwritten by its figure's sidecar.
@@ -173,7 +186,9 @@ Full synthetic validation (`python scripts/validate_coastal.py -o runs/coastal`,
 ## References
 
 - [@battjes1978energy]
+- [@booij2009distributed]
 - [@dangremond1996wave]
+- [@eldeberky1996nonlinear]
 - [@goda1967laboratory]
 - [@goda2010random]
 - [@hasselmann1973jonswap]

@@ -55,10 +55,6 @@ Workflow-specific open work lives under `## Limitations and open issues` on each
   bathymetry, and forcing is not yet propagated across workflows.
 - **Climate scenarios**: sea-level rise allowances and CMIP6 wave-climate projections are not
   implemented.
-- **Wave set-up under OpenMP**: the SWAN 41.51 manual (SETUP) says set-up "is not supported in
-  case of parallel runs using either MPI or OpenMP". MPI runs with `SETUP` now fall back to 1
-  process, but OpenMP runs (the official build, all threads by default) still use threads.
-  Check a set-up case with `--threads 1` against the default before relying on set-up numbers.
 - **MPI load balance on land-heavy grids**: requests write no bottom exception value, which
   the manual asks for in MPI runs so land is left out of the strip split
   (`docs/kb/guides/parallel-runs.md`).
@@ -71,6 +67,74 @@ When a workflow changes, update its page in [`docs/kb/`](kb/README.md) (enforced
 Short dated log so Claude and Antigravity stay in sync across sessions.
 `CLAUDE.md` imports `AGENTS.md` and points Claude here automatically.
 
+- **2026-12-26 (Claude, branch `fix/energy-gaps-and-labels`)**: `render_report.py` has `--footer TEXT` (default unchanged,
+  empty for none) and `--toc-after-title`.
+- **2026-12-26 (Claude, branch `fix/energy-gaps-and-labels`)**: `energy.analyse` with `te` given no
+  longer drops samples without `tp` from power, Hs, Te, annual, monthly and seasonal results; only
+  the Hs-Tp table and mean Tp use fewer, counted in `n_without_tp`. `wave_energy.py maps` no longer
+  crashes on an output point that is dry in every state (listed in `energy_maps.json` `dry_points`)
+  and counts the dry hours of other points (`dropped_hours`). At a wet point, hours in which no waves
+  reach it now count as zero power and Hs (`hours_without_waves`), not as dry: numbers of sheltered
+  points are lower than before. Its `standards_meta` datum is now the
+  template's (`unspecified` when none) instead of a fixed "bathymetry MSL".
+- **2026-12-26 (Claude, branch `feature/openmeteo-record`)**: `fetch openmeteo-record`
+  (`src/swanagent/openmeteo.py`) writes `era5_<year>.npz` records from Open-Meteo (CC BY 4.0,
+  attribution "Weather data by Open-Meteo.com"; free API non-commercial only, 10,000 calls a
+  day, 5,000 an hour, 600 a minute; `tp` missing after 18 November 2024). Against ARCO-ERA5 at
+  Sumba (40 hours): Hs within 0.01 m, Te and Tp within 0.03 s, direction within 0.5 degrees,
+  wind within 0.53 m/s (measured with Open-Meteo's default wind
+  cell, before the code used `cell_selection=sea`). Details in [`forcing.md`](kb/forcing.md).
+- **2026-12-28 (Codex, v0.3.2 release note)**: requests with wave setup and triads enabled
+  (`coastal`, `swell`, or `triad: true`) now use `TRIAD LTA` per grid. This avoids NaN when setup
+  floods a dry point. The report names LTA or warns about explicitly selected DCTA.
+  **Existing setup runs can change even when the bed stays wet.** In the supplied SWAN 41.51AB
+  comparison on a permanently wet bed, the largest nearshore changes were -7% in Hs and -30%
+  in Tm01. Peak setup rose from 0.024 m to 0.030 m. Neither method was tested against observations
+  in that comparison. Requests without setup keep their previous physics. See
+  `docs/kb/coastal-structures.md` and `scripts/check_setup_openmp.py`.
+- **2026-12-25 (Claude, branch `feat/convert`, issue #148)**: new command `swanagent convert RUNDIR
+  --to netcdf,geotiff,gpkg,xlsx [--epsg CODE]` (`src/swanagent/convert.py`, page
+  `docs/kb/convert.md`, optional extra `convert`). One reader, one small writer per format, each
+  file checked against the run before it is renamed. A run in metres never gets a guessed
+  projection. `export` still means the reproducibility bundle. `results.collect` takes `kinds=` so
+  a caller can leave out the large map tables. The CI `test` job installs the extra.
+  Shared readers fixed on the way: `parse_swn` missed `SET NAUTICAL` written in full and `NOR=60`,
+  and figures took the convention from any line with SET and NAUT, comments too; a regular
+  `COMPGRID` map takes its nodes from `CGRID` (the table drops a latitude of -9 and repeats
+  coordinates on fine grids); times with seconds are cut to the minute instead of failing at
+  hh:59:50; time-varying `POINTS ... FILE` tables keep the names in `<name>.names`.
+  After the PR review: two outputs in one minute no longer stop `plots.load_run` (time levels are
+  split by the full time), each map of a folder has its own peak time in the GeoTIFF, and
+  `convert_manifest.json` drops files made from another `outcome.json`.
+- **2026-12-25 (Claude, branch `fix/results-csv-precision`, issue #147)**: `results.csv` keeps the
+  digits of the SWAN table. It rounded every number to 6 significant figures, which moved a UTM
+  northing by metres and a longitude by tens of metres. Parquet and `results.collect` were right.
+  Rebuild an old CSV with `swanagent results RUNDIR --format csv`.
+- **2026-12-27 (Claude, branch `fix/request-output-folder`)**: `run_request` cleared `-o` even when it
+  held the request or a file the request names, and on every request error. It now refuses the first
+  and leaves a non-empty `-o` as it is on the second (no `outcome.json` is written then: read the
+  returned error or the exit code). `tests/test_request_output_folder.py`.
+- **2026-12-25 (Claude, branch `fix/windows-names-137`, issue #137)**: names like "Đà Nẵng" run on a
+  real Windows (GitHub runner, code page 1252). Point and folder names already worked; site, nest
+  and transect names did not, because SWAN opens file names in the ANSI code page. File names in a
+  deck are now ASCII (`swangen.generator.ascii_name`); results keep the user's names. Use it for any
+  new file name built from a user's name. CI job `windows-names` in `tests.yml`. Not tried: MS-MPI
+  runs from such folders.
+- **2026-12-25 (Claude, branch `fix/issue-135-intel-mac-setup`)**: one-command setup on Intel Macs
+  (issue #135). Setup no longer calls Homebrew there; `setup.fix_dylibs` copies the four libraries
+  of gfortran 12.1, the compiler of the official build, next to `swan.exe`. The conda-forge SWAN is
+  the fallback: it runs, but has no OpenMP. The setup workflow has a 30-minute limit.
+- **2026-12-25 (Claude, issue #136, branch `fix/setup-openmp`)**: wave set-up on several OpenMP
+  threads. New `scripts/check_setup_openmp.py` compares 1 thread with 2, 3, 4 and 8 on four
+  cases; every grid value and the hotfile were identical with the official Linux build. Set-up
+  runs keep their threads (the manual says this is unsupported) and the report carries a note
+  (`swan_runner.setup_threads_note`). Found on the way: `SETUP` + `TRIAD` (DCTA) NaN, addressed in the 2026-12-28 entry.
+- **2026-12-26 (Claude, branch `fix/safe-run-names`)**: a nest named `..` made `run_request` clear
+  the parent of the `-o` folder, and an operation named `../x` was written outside it. Names that
+  become folders are now checked first (`swanagent.names.unsafe_name`), and a nest or spin-up run
+  clears only a folder directly in `-o`. `scripts/wave_energy.py` has the same rules for point
+  names on `fix/energy-gaps-and-labels`: let it call `unsafe_name` once both are merged.
+  With #137 merged, the check looks at the ASCII folder a name really gets ("cọn" becomes `con`).
 - **2026-12-22 (Claude, release v0.3.1, branch `release/v0.3.1`)**: version 0.3.1 in
   `pyproject.toml`, `src/swanagent/__init__.py`, `CITATION.cff`; README lists v0.3.1. Ships the
   review and workflow-check fixes (PRs 129-133). Schema and policy versions that start with 0.3.0

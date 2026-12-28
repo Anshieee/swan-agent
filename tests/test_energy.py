@@ -1,6 +1,7 @@
 """Wave energy resource: power formulas, occurrence tables, statistics, SWAN states and maps."""
 import copy
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -217,6 +218,21 @@ def test_swan_transp_matches_spectrum_power(tmp_path):
     assert EN.power_from_table(pt.var)[0, 0] == pytest.approx(r["omni"], rel=0.08)
 
 
+def test_offshore_stops_before_it_writes_anything_for_an_unsafe_point_name(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import wave_energy as WE
+    t, hs, te, dr = record(1)
+    rec = tmp_path / "rec"; rec.mkdir()
+    np.savez(rec / "era5_2001.npz", time=t, lat=np.array([0.0]), lon=np.array([0.0]),
+             hs=hs[:, None, None], te=te[:, None, None], dir=dr[:, None, None])
+    (tmp_path / "t.yaml").write_text(yaml.safe_dump({"nests": [{"points": [{"name": "../.."}]}]}))
+    out = tmp_path / "energy"
+    with pytest.raises(SystemExit, match="point name"):
+        WE.main(["offshore", str(rec), "--lon", "0", "--lat", "0",
+                 "--template", str(tmp_path / "t.yaml"), "-o", str(out)])
+    assert not out.exists()
+
+
 @pytest.mark.skipif(SKIP_SWAN, reason="no SWAN executable, or SWANAGENT_SKIP_SWAN=1")
 def test_wave_energy_script_end_to_end(tmp_path):
     """offshore -> SWAN states -> maps on a small cartesian beach."""
@@ -315,3 +331,277 @@ def test_variability_persistence_and_wec_yield_cli(tmp_path):
     assert 0 < ydata["capacity_factor_pct"] <= 100.0
     assert ydata["capture_width_ratio"] is not None
     assert (out_dir / "wec_yield.md").exists()
+
+
+# ------------------------------------------------------------------ gaps in Tp
+
+GOLDEN = ROOT / "tests" / "fixtures" / "energy_analyse_gapless.json"
+
+
+def gapless_record():
+    """A year and a bit of 3-hourly samples with no gaps and no random numbers."""
+    t = np.arange(np.datetime64("2001-01-01T00", "h"), np.datetime64("2002-03-01T00", "h"), np.timedelta64(3, "h"))
+    i = np.arange(len(t))
+    hs = 1.8 + 0.9 * np.sin(i / 37.0) + 0.3 * np.cos(i / 5.0)
+    te = 9.0 + 2.0 * np.sin(i / 53.0)
+    return t, hs, te, te / 0.88 + 0.5 * np.cos(i / 11.0), (210 + 40 * np.sin(i / 29.0)) % 360
+
+
+def assert_same(new, old, where="res"):
+    if isinstance(old, dict):
+        assert new.keys() == old.keys(), where
+        for k in old:
+            assert_same(new[k], old[k], f"{where}.{k}")
+    elif isinstance(old, list):
+        assert len(new) == len(old), where
+        for i, v in enumerate(old):
+            assert_same(new[i], v, f"{where}[{i}]")
+    elif isinstance(old, float):
+        assert new == pytest.approx(old, rel=1e-12, abs=1e-12, nan_ok=True), where
+    else:
+        assert new == old, where
+
+
+def test_analyse_without_gaps_is_unchanged():
+    """The fixture holds the result analyse() gave at 65208c2, before Tp gaps were handled."""
+    t, hs, te, tp, dr = gapless_record()
+    res = json.loads(json.dumps(EN.analyse(t, hs, te=te, tp=tp, direction=dr, site="golden"), default=float))
+    assert_same(res, json.loads(GOLDEN.read_text(encoding="utf-8")))
+
+
+def test_analyse_keeps_hours_without_tp(tmp_path):
+    t, hs, te, tp, dr = gapless_record()
+    gap = tp.copy(); gap[t >= np.datetime64("2001-11-18T00", "h")] = np.nan
+    have = np.isfinite(gap)
+    full = EN.analyse(t, hs, te=te, direction=dr)
+    res = EN.analyse(t, hs, te=te, tp=gap, direction=dr)
+    for k in ("n", "start", "end", "years", "mean_power_kw", "annual_energy_mwh_per_m", "mean_hs", "mean_te",
+              "annual_mean_kw", "monthly", "seasonal_mean_kw", "occurrence", "exceedance_power", "directional"):
+        assert_same(res[k], full[k], k)
+    # only the Tp results use fewer samples, and they say how many
+    assert res["n_without_tp"] == int((~have).sum()) > 0
+    assert res["mean_tp"] == pytest.approx(gap[have].mean())
+    assert np.sum(res["occurrence_hs_tp"]["hours_per_year"]) == pytest.approx(8766)
+    note = f"{int((~have).sum())} of {len(t)} samples have no Tp"
+    assert note in EN.to_text(res)
+    EN.write_outputs(res, tmp_path, plots=False)
+    assert note in (tmp_path / "energy.md").read_text(encoding="utf-8")
+    # no Tp at all: no Tp table, the rest as without tp
+    none = EN.analyse(t, hs, te=te, tp=np.full(len(t), np.nan), direction=dr)
+    assert "occurrence_hs_tp" not in none and "mean_tp" not in none
+    assert none["n"] == len(t) == none["n_without_tp"]
+
+
+def test_analyse_from_tp_still_drops_hours_without_tp():
+    t, hs, te, tp, _ = gapless_record()
+    gap = tp.copy(); gap[:100] = np.nan
+    res = EN.analyse(t, hs, tp=gap)
+    assert res["n"] == len(t) - 100 and "n_without_tp" not in res
+
+
+# ------------------------------------------------------------------ dry output points
+
+def fake_maps_run(tmp_path, monkeypatch, points, template_extra=None, args=("--no-plot",)):
+    """A states folder with two finished state runs and no SWAN. ``points`` maps a name to the
+    Hs ratio near/offshore in each state. None: dry by depth (NaN, as load_run gives SWAN's
+    exception values). 0: wet but no waves reach it (Hs 0, no period)."""
+    from types import SimpleNamespace as NS
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import wave_energy as WE
+    work = tmp_path / "energy"; work.mkdir()
+    states = [{"name": f"e{k:03d}", "hs": hs, "te": 9.0, "dir": 200.0, "p_off": float(EN.power(hs, 9.0))}
+              for k, hs in enumerate((1.0, 2.0))]
+    t = np.arange(np.datetime64("2001-01-01T00", "h"), np.datetime64("2002-01-01T00", "h"), np.timedelta64(3, "h"))
+    assign = np.arange(len(t)) % 2
+    hs = np.where(assign == 0, 1.0, 2.0)
+    np.savez(work / "states.npz", time=t, hs=hs, te=np.full(len(t), 9.0), dir=np.full(len(t), 200.0),
+             p=EN.power(hs, 9.0), assign=assign)
+    (work / "states.json").write_text(json.dumps({"site": "fake", "record": [str(t[0]), str(t[-1])],
+                                                  "coverage": 1.0, "wind": False, "states": states}))
+    for s in states:
+        rd = work / "out" / s["name"]; rd.mkdir(parents=True)
+        (rd / "outcome.json").write_text(json.dumps({"status": "PASS"}))
+        (work / f"{s['name']}.yaml").write_text(yaml.safe_dump({"name": s["name"], **(template_extra or {})}))
+
+    class Map:
+        name, var, x, y = "MAP", {"HS": np.array([[1.0]]), "TMM10": np.array([[9.0]]), "DEP": np.array([[20.0]])}, \
+            np.array([0.0]), np.array([0.0])
+
+        def __getitem__(self, key):
+            return self.var[key]
+
+    def grids(rd):
+        k = int(rd.name[1:])
+        near = [points[n][k] for n in points]
+        var = {"HS": np.array([[np.nan if r is None else r * states[k]["hs"] for r in near]]),
+               "TMM10": np.array([[9.0 if r else np.nan for r in near]]),
+               "DEP": np.array([[np.nan if r is None else 20.0 for r in near]])}
+        return [("main", NS(maps=[Map()],
+                            points=[NS(names=list(points), xy=np.zeros((len(points), 2)), var=var)]))]
+
+    monkeypatch.setattr(WE, "_grids", grids)
+    monkeypatch.setattr(WE, "_plot_maps", lambda *a, **k: None)
+    out = tmp_path / "results"
+    rc = WE.main(["maps", str(work), *args, "-o", str(out)])
+    return rc, out, json.loads((out / "energy_maps.json").read_text(encoding="utf-8")), len(t)
+
+
+def test_maps_reports_dry_points_and_finishes(tmp_path, monkeypatch, capsys):
+    rc, out, s, n = fake_maps_run(tmp_path, monkeypatch,
+                                  {"WET": (0.5, 0.5), "DRY": (None, None), "HALF": (None, 0.5)})
+    text = capsys.readouterr().out
+    assert rc == 0
+    assert set(s["points"]) == {"WET", "HALF"} and not (out / "points" / "DRY").exists()
+    assert s["dry_points"] == {"DRY": {"xy": [0.0, 0.0], "dropped_hours": n * 3}}
+    assert (s["points"]["WET"]["dropped_hours"], s["points"]["HALF"]["dropped_hours"]) == (0, n // 2 * 3)
+    # HALF is wet with state 1 (offshore Hs 2) only: its figures cover those hours alone
+    half = s["points"]["HALF"]
+    assert half["mean_power_kw"] == pytest.approx(float(EN.power(1.0, 9.0, 20.0)), rel=1e-6)
+    assert half["annual_energy_mwh_per_m"] == pytest.approx(half["mean_power_kw"] * 8.766)
+    assert half["depth_m"] == 20.0 and half["hours_without_waves"] == 0
+    md = (out / "energy_points.md").read_text(encoding="utf-8")
+    assert "mean power, P / offshore and annual energy are too high as whole-year values" in md
+    for doc in (text, md):
+        assert "DRY: dry in every sea state" in doc
+        assert f"HALF: dry in {n // 2 * 3} of {n * 3} record hours" in doc
+        assert "WET: dry" not in doc
+
+
+def test_maps_with_every_point_dry_still_writes_the_maps(tmp_path, monkeypatch):
+    rc, out, s, _ = fake_maps_run(tmp_path, monkeypatch, {"A": (None, None), "B": (None, None)})
+    assert rc == 0 and s["points"] == {} and set(s["dry_points"]) == {"A", "B"}
+    assert (out / "power_maps_main_map.npz").exists() and s["grids"]["main:MAP"]["max_mean_kw"] > 0
+
+
+def test_maps_counts_hours_without_waves_as_zero(tmp_path, monkeypatch, capsys):
+    rc, out, s, n = fake_maps_run(tmp_path, monkeypatch, {"LEE": (0.5, 0)})
+    point = s["points"]["LEE"]
+    mean = float(EN.power(0.5, 9.0, 20.0)) / 2                       # waves in every other sample only
+    assert rc == 0 and s["dry_points"] == {}
+    assert point["mean_power_kw"] == pytest.approx(mean, rel=1e-6)
+    assert point["annual_energy_mwh_per_m"] == pytest.approx(mean * 8.766, rel=1e-6)
+    assert point["mean_hs"] == pytest.approx(0.25) and point["mean_te"] == pytest.approx(9.0)
+    assert (point["dropped_hours"], point["hours_without_waves"]) == (0, n // 2 * 3)
+    assert all(v == pytest.approx(mean, rel=0.01) for v in point["seasonal_mean_kw"].values())
+    res = json.loads((out / "points" / "LEE" / "energy.json").read_text(encoding="utf-8"))
+    assert res["n"] == n and res["n_without_waves"] == n // 2 and res["step_h"] == 3
+    occ = res["occurrence"]
+    assert np.sum(occ["hours_per_year"]) == pytest.approx(8766 / 2)
+    assert np.sum(occ["energy_mwh_per_m_year"]) == pytest.approx(res["annual_energy_mwh_per_m"])
+    text = capsys.readouterr().out
+    assert f"LEE: no waves reach it in {n // 2 * 3} of {n * 3} record hours" in text and "dry" not in text
+    assert f"{n // 2} of {n} samples have no waves" in (out / "points" / "LEE" / "energy.txt").read_text()
+    z = np.load(out / "points" / "LEE" / "transfer.npz")
+    assert (z["hs"] == 0).sum() == n // 2 and np.isnan(z["te"]).sum() == n // 2
+    assert not z["dry"].any() and not z["state_dry"].any()
+
+
+def test_maps_with_a_wet_point_that_never_gets_waves(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    rc, out, s, n = fake_maps_run(tmp_path, monkeypatch, {"LEE": (0, 0)}, args=())
+    point = s["points"]["LEE"]
+    assert rc == 0 and s["dry_points"] == {} and point["hours_without_waves"] == n * 3
+    assert point["mean_power_kw"] == 0 and point["mean_hs"] == 0 and np.isnan(point["mean_te"])
+    assert (out / "points" / "LEE" / "monthly_power.png").exists()
+
+
+def test_maps_rerun_removes_the_folder_of_a_point_that_is_now_dry(tmp_path, monkeypatch):
+    stale = tmp_path / "results" / "points" / "DRY"
+    stale.mkdir(parents=True); (stale / "transfer.npz").write_bytes(b"old")
+    fake_maps_run(tmp_path, monkeypatch, {"DRY": (None, None)})
+    assert not stale.exists()
+
+
+def test_maps_without_the_state_request_files_has_no_datum(tmp_path, monkeypatch, capsys):
+    real = Path.read_text
+
+    def gone(self, *a, **k):
+        if self.name == "e000.yaml":
+            raise FileNotFoundError(self)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", gone)
+    rc, _, s, _ = fake_maps_run(tmp_path, monkeypatch, {"WET": (0.5, 0.5)}, {"datum": "LAT"})
+    assert rc == 0 and s["standards_meta"]["datum"] == "unspecified"
+    assert "e000.yaml is missing: vertical datum left unspecified" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ vertical datum
+
+@pytest.mark.parametrize("template, datum", [({"datum": "LAT"}, "LAT"), ({}, "unspecified"),
+                                             ({"datum": "unknown"}, "unspecified")])
+def test_maps_writes_the_template_datum(tmp_path, monkeypatch, template, datum):
+    _, out, s, _ = fake_maps_run(tmp_path, monkeypatch, {"WET": (0.5, 0.5)}, template)
+    point = json.loads((out / "points" / "WET" / "energy.json").read_text(encoding="utf-8"))
+    for sm in (s["standards_meta"], point["standards_meta"]):
+        assert sm["datum"] == datum
+        assert sm["provenance"]["datum"]["source"] == ("unknown" if datum == "unspecified" else "user")
+
+
+def test_maps_datum_keeps_verification_and_bathymetry_datum(tmp_path, monkeypatch):
+    _, _, s, _ = fake_maps_run(tmp_path, monkeypatch, {"WET": (0.5, 0.5)},
+                               {"datum": "MSL", "datum_verified": True,
+                                "bathymetry": {"depth": 10, "datum": "LAT"}})
+    sm = s["standards_meta"]
+    assert sm["datum"] == "MSL" and sm["provenance"]["datum"]["verified"] is True
+    assert sm["provenance"]["bathymetry_datum"]["value"] == "LAT"
+    assert sm["datum_alignment"]["status"] == "unresolved" and any("MSL vs LAT" in c for c in sm["caveats"])
+
+
+def test_analyse_at_depth_does_not_claim_msl():
+    t, hs, te, _ = record(1)
+    assert EN.analyse(t, hs, te=te, depth=20.0)["standards_meta"]["datum"] == "unspecified"
+    assert EN.analyse(t, hs, te=te)["standards_meta"]["datum"] == "deep water"
+
+
+@pytest.mark.parametrize("bad", ["", "  ", ".", "..", "../..", "a/b", "a\\b", "C:swanfix_nosuch",
+                                 "/swanfix_nosuch", "A.", "A ", "a?b", "NUL", "good"])
+def test_maps_stops_before_it_touches_anything_for_an_unsafe_point_name(tmp_path, monkeypatch, bad):
+    out = tmp_path / "results"
+    kept = [tmp_path / "keep.txt", out / "keep.txt", out / "points" / "GOOD" / "energy.json"]
+    for f in kept:
+        f.parent.mkdir(parents=True, exist_ok=True); f.write_text("keep")
+    with pytest.raises(SystemExit, match="point name"):           # a message: exit code 1
+        fake_maps_run(tmp_path, monkeypatch, {"GOOD": (0.5, 0.5), bad: (None, None)})
+    assert all(f.read_text() == "keep" for f in kept)
+    assert (tmp_path / "energy" / "states.json").exists()
+    assert sorted(p for p in out.rglob("*") if p.is_file()) == sorted(kept[1:])
+
+
+@pytest.mark.parametrize("request_points", [
+    {"points": [{"name": "A"}, {"name": "A"}]},
+    {"points": [{"name": "A "}]},
+    {"points": [{"name": str(Path("C:/swanfix_nosuch"))}]},
+    {"points": [{"name": "A"}], "nests": [{"points": [{"name": "a"}]}]}])
+def test_maps_checks_the_point_names_as_the_request_writes_them(tmp_path, monkeypatch, request_points):
+    with pytest.raises(SystemExit, match="point name"):
+        fake_maps_run(tmp_path, monkeypatch, {"A": (0.5, 0.5)}, template_extra=request_points)
+    assert not (tmp_path / "results").exists()
+
+
+def test_maps_keeps_working_for_unusual_but_safe_point_names(tmp_path, monkeypatch):
+    names = ["Buoy 1.5 m", "R\u00edo-Grande_2", "PTS#1", ".hidden", "(north)", "A"]
+    rc, out, s, _ = fake_maps_run(
+        tmp_path, monkeypatch, {nm: (0.5, 0.5) for nm in names},
+        template_extra={"points": [{"name": nm} for nm in names], "nests": [{"points": [{"name": "A"}]}]})
+    assert rc == 0 and set(s["points"]) == set(names)
+    assert all((out / "points" / nm / "transfer.npz").exists() for nm in names)
+
+
+def test_only_a_real_point_folder_is_ever_deleted(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import wave_energy as WE
+    points = tmp_path / "results" / "points"
+    (points / "OLD").mkdir(parents=True); (points / "GOOD").mkdir()
+    other = tmp_path / "other"; other.mkdir(); (other / "file").write_text("keep")
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(other), str(points / "LINK"))
+    else:
+        (points / "LINK").symlink_to(other, target_is_directory=True)
+    for nm in ("", ".", "..", "../..", "LINK", str(other), "MISSING"):
+        WE._remove_point_folder(points, nm)
+    assert (other / "file").read_text() == "keep"
+    assert (points / "GOOD").is_dir() and (points / "LINK").exists()
+    WE._remove_point_folder(points, "OLD")
+    assert not (points / "OLD").exists()

@@ -154,6 +154,7 @@ def nearshore(a):
             t, x, _ = hourly
             te = x["te"] if "te" in x else EN.te_from_tp(x["tp"])
             ok = np.isfinite(x["hs"]) & np.isfinite(te) & np.isfinite(x["dir"])
+            ok &= (x["hs"] > 0) & (te > 0)      # a measured 0 may be "no data": left out
             ran = z["ran"].astype(bool)
             states = [{"hs": h, "te": e, "dir": d} for h, e, d in zip(z["state_hs"][ran], z["state_te"][ran], z["state_dir"][ran])]
             idx = np.flatnonzero(ran)
@@ -161,21 +162,29 @@ def nearshore(a):
             asg[ok] = idx[EN.assign_states(x["hs"][ok], te[ok], x["dir"][ok], states)]
             hs = np.where(ok, z["kh"][asg] * x["hs"], np.nan)
             ten = np.where(ok, z["kt"][asg] * te, np.nan)
-            dry = ok & ((hs <= 0) | (ten <= 0))
-            s = {"hs": np.where(dry, np.nan, hs), "te": np.where(dry, np.nan, ten),
-                 "dir": np.where(np.isfinite(z["near_dir"][asg]), z["near_dir"][asg], x["dir"])}
+            calm = ok & ((hs <= 0) | (ten <= 0))
+            if "state_dry" in z.files:                 # dry by depth; else wet with no waves (Hs 0)
+                dry = ok & z["state_dry"][asg]
+                calm &= ~dry
+            else:                                      # results of an older maps run: not told apart
+                dry, calm = calm, np.zeros(len(t), bool)
+            s = {"hs": np.where(dry, np.nan, np.where(calm, 0.0, hs)), "te": np.where(dry | calm, np.nan, ten),
+                 "dir": np.where(np.isfinite(z["near_dir"][asg]), z["near_dir"][asg], x["dir"]), "calm": calm}
             if "u10" in x:
                 s["u10"], s["v10"] = x["u10"], x["v10"]
             cav.append("hourly offshore record mapped onto the SWAN states (nearest state in Hs, Te, direction)")
-            ndry = int(dry.sum())
+            ndry, ncalm = int(dry.sum()), int(calm.sum())
         else:
             if "u10" in need:
                 raise SystemExit("a wind limit at nearshore points needs --record with u10,v10")
             t = z["time"].astype("datetime64[h]")
-            s = {"hs": z["hs"], "te": z["te"], "dir": np.where(np.isfinite(z["dir"]), z["dir"], np.nan)}
-            ndry = int(z["dry"].sum())
+            s = {"hs": z["hs"], "te": z["te"], "dir": np.where(np.isfinite(z["dir"]), z["dir"], np.nan),
+                 "calm": z["hs"] == 0}                     # maps writes 0 where no waves reach the point
+            ndry, ncalm = int(z["dry"].sum()), int((z["hs"] == 0).sum())
         if ndry:
             cav.append(f"{ndry} record samples are dry at this point and left out")
+        if ncalm:
+            cav.append(f"{ncalm} record samples have no waves at this point and count as Hs 0")
         series[nm] = (t, s, cav)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     return _run(series, ops, cfg["months"], out, a.allow_coarse, [], not a.no_plot, cfg["site"] or a.site)

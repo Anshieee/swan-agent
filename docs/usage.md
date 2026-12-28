@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md) · [Install](install.md) · [Cheatsheet](cheatsheet.md) · [Knowledge base](kb/README.md)
 
-Contents: [Commands](#commands) · [Request format](#request-format) · [Figures](#figures) ·
+Contents: [Commands](#commands) · [Request format](#request-format) · [Figures](#figures) · [GIS and Excel files](#files-for-gis-matlab-and-excel) ·
 [Satellite check](#check-against-satellite-altimetry) · [Data downloads](#data-downloads) ·
 [Sweeps](#sensitivity-sweeps) · [Long runs](#long-and-many-runs) ·
 [Workflows](#workflows-built-on-swan-runs) · [Tests](#tests-and-benchmarks) · [Not covered yet](#not-covered-yet)
@@ -20,6 +20,7 @@ swanagent setup [--yes] [--check]                              # first-time setu
 swanagent doctor [--fix-dlls]                                  # check the SWAN install
 swanagent summary runs/beach                                   # re-print a report
 swanagent results runs/beach                                   # (re)build results.csv/.parquet
+swanagent convert runs/beach --to netcdf,xlsx                  # files for GIS, MATLAB, Python and Excel
 swanagent plot runs/beach                                      # (re)draw the figures of a run
 swangen spec.yaml -o out.swn                                   # just write the .swn
 swancheck check RUN_DIR --case refrac --ref REF_DIR            # just check a run
@@ -220,8 +221,14 @@ them SWAN's diffraction did not converge in our tests and grew spikes at grid ed
 should be L/10 to L/5 near breakwater tips; the report says when they are coarser. Setup
 adds `SETUP` to every table; SWAN sets it to zero at the deepest grid point, computes it for
 open coasts only (not lakes or closed basins), and not on lon/lat grids, so the builder
-refuses `setup` with `coordinates: spherical`. It runs with the OpenMP build (same result as
-serial in our test) but not with MPI.
+refuses `setup` with `coordinates: spherical`. It runs on OpenMP threads: the manual does not
+support that, but four cases gave results identical to one thread, and the report carries a note
+([coastal structures](kb/coastal-structures.md)); `--threads 1` stays within the manual. It does
+not run with MPI. With setup on, `coastal`, `swell` and `triad: true` use `TRIAD LTA` on that grid.
+The report names the method. Nearshore Hs, mean periods and setup can change even if the bed
+stays wet. In a physics mapping, `triad: {method: lta}` or `triad: {method: dcta}` selects
+the method explicitly. With DCTA the report warns that flooding a dry point can cause NaN.
+Without setup, `triad: true` still writes bare `TRIAD` (DCTA in SWAN 41.51).
 
 The checker reports Hs on both sides of every obstacle (`obstacle:<name>`, WARN when the line
 has no visible effect, which happens when it misses the wet grid lines) and the setup range
@@ -268,6 +275,11 @@ nests:
     transects: [...]
     map: true
 ```
+
+Run, nest and transect names become folders and files, so a name that is blank, is `.` or `..`,
+has a control character or one of `< > : " / \ | ? *`, or is a Windows device name (`NUL`, ...)
+stops the request before anything in the run folder is written or deleted. A nest name may also not
+end in a dot or a blank, or repeat another run's name in upper or lower case.
 
 For regular grids and rectangular-bounded curvilinear nests on a regular parent, the coarse run
 writes 2D spectra along each nest's outline (`NGRID` + `NESTOUT`); for curved/warped curvilinear
@@ -356,6 +368,29 @@ render unrotated regular grids, rotated regular grids, curvilinear `COMPGRID` ou
 unstructured triangular meshes (`fort.14`, Triangle `.node`/`.ele`, Easymesh `.n`/`.e`,
 `BLOCK ... .mat`, or nodal tables via Delaunay fallback with spatially thinned arrows).
 
+## Files for GIS, MATLAB and Excel
+
+```bash
+pip install "swan-agent[convert]"                              # once: the file libraries
+swanagent convert runs/storm --to netcdf,geotiff,gpkg,xlsx     # lon/lat run
+swanagent convert runs/beach --to geotiff,gpkg --epsg 32748    # run in metres: say its projection
+```
+
+| Format | Holds | Opens in |
+|---|---|---|
+| `netcdf` | every map quantity and time step on the run's own grid, one file per grid | MATLAB, Python, Panoply, QGIS |
+| `geotiff` | Hs at the peak time, highest Hs, peak period, direction, depth, one file per grid | QGIS, ArcGIS |
+| `gpkg` | points, transects, zones, obstacles, grid outlines | QGIS, ArcGIS |
+| `xlsx` | summary, points, time series, transects, warnings and assumptions | Excel |
+
+The files go to `RUNDIR/converted/` (or `-o`), with `convert_manifest.json` (SHA-256 and check
+results); the run itself does not change. Each file is reopened and compared with the run
+before it gets its name. A run in metres does not record its projection: GeoTIFF and GeoPackage
+stop without `--epsg`, NetCDF and Excel say "projection not given". Maps of rotated,
+curvilinear and triangular grids are interpolated for GeoTIFF and labelled so. A FAIL run needs
+`--allow-fail`, existing files need `--overwrite`. Method and limits: [docs/kb/convert.md](kb/convert.md).
+To hand over a run so that someone can repeat it, use `swanagent export`.
+
 ## Check against satellite altimetry
 
 `swanagent validate RUNDIR` compares the run's Hs map with significant wave height measured
@@ -372,13 +407,30 @@ folders (e.g. consecutive months) are scored together. Details: [docs/kb/validat
 
 ## Data downloads
 
-`python -m swanagent.fetch era5|era5-record|gmrt|tide|altimetry|osm-land|landcover` downloads the open
+`python -m swanagent.fetch era5|era5-record|openmeteo-record|gmrt|tide|altimetry|osm-land|landcover` downloads the open
 data a request needs (ERA5 from ARCO on Google Cloud, GMRT, NOAA STOFS and IMOS altimetry
 on AWS, the OpenStreetMap coastline, Overture Maps land cover such as mangroves on AWS), no keys. `fetch era5-spectra` gets ERA5 2D wave
 spectra from the Copernicus CDS and needs your own free CDS key in `~/.cdsapirc`
 (`%USERPROFILE%\.cdsapirc` on Windows) or the `CDSAPI_KEY` environment variable; see
 <https://cds.climate.copernicus.eu/how-to-api>. CDS requests queue for an hour or more, and
 a rerun picks up the same queued jobs.
+
+`fetch openmeteo-record --bbox LON0 LAT0 LON1 LAT1 --start 1979 --end 2025 -o rec/` writes
+yearly ERA5 wave and wind series at the box centre from [Open-Meteo](https://open-meteo.com/),
+in the same files as `era5-record`, with `source.json` naming source and licence. Weather data
+by Open-Meteo.com, CC BY 4.0; **the free API is for non-commercial use only**, with limits of
+10,000 calls a day, 5,000 an hour and 600 a minute ([terms](https://open-meteo.com/en/terms), checked 2026-12-26).
+A request longer than 2 weeks counts as several calls
+([pricing](https://open-meteo.com/en/pricing), checked 2026-12-26): one year is about 26, so
+47 years of waves and wind is about 2,450 calls, not 94. Wind is taken from the nearest sea
+cell. A year can be fetched from 11 January of the next year (ERA5 lag).
+The wave record starts in 1950 (checked 2026-12-26 at 7.5S 106.25E and 30S 140W); an earlier
+year, or a land point, is refused.
+A rerun continues after the last finished year. Peak period
+(`tp`) is missing after 18 November 2024, so the default `load_record` (which needs `tp`) refuses
+a folder starting in 2024 or later. Against ARCO-ERA5 at Sumba (40 hours): Hs within
+0.01 m, Te and Tp within 0.03 s, direction within 0.5 degrees, wind within 0.53 m/s
+(measured with Open-Meteo's default wind cell, before the code used `cell_selection=sea`).
 
 ## Sensitivity sweeps
 

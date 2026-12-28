@@ -6,7 +6,7 @@ modules: [src/swanagent/operations.py]
 scripts: [scripts/operations.py]
 tests: [tests/test_operations.py]
 related: [wave-energy, design-waves, water-levels, site-report]
-verified: 2026-12-15 PR 78
+verified: 2026-12-28 safe operation names, hours without waves at map points
 ---
 
 # Operational weather windows and downtime
@@ -49,6 +49,8 @@ months: all                   # or e.g. [Dec, Jan, Feb]
 ```
 
 Limit keys: `hs_max` (m), `tp_max`, `tp_min`, `te_max`, `te_min` (s), `wind_max` (m/s at 10 m), `dir_from` ([from, to] clockwise, nautical coming-from). `operations.parse_operation` refuses an operation without limits, without `source`, with unknown keys, with `dir_from` alone, with `duration_h <= 0`, or with `alpha` outside (0, 1].
+
+Each operation `name` is its folder under `OUT`. A name that cannot be a folder of its own on every system (blank, `.` or `..`, a control character or one of `< > : " / \ | ? *`, a dot or blank at the end, a Windows device name such as `NUL`) stops the script before it writes anything, and so do two names that differ only in upper and lower case.
 
 **Offshore** (`scripts/operations.py offshore REC... --lon LON --lat LAT --ops ops.yaml -o OUT`): hourly `era5-record` folders read with `energy.load_record`. Variables: `hs` always; `tp` or `te` for a period limit; `dir` for `dir_from`; `u10,v10` for `wind_max` (`python -m swanagent.fetch era5-record --vars hs,tp,dir,u10,v10`).
 
@@ -100,7 +102,7 @@ None known (no SWAN run of its own; nearshore values come from the wave-energy s
 - **TR default is a guess:** TR = 2 x duration when no contingency is given is the usual marine-operations convention, but its wording in DNV-ST-N001 is not checked; give `contingency_h` explicitly.
 - **No alpha table:** the user supplies alpha; a built-in table needs the DNV-ST-N001 text checked first.
 - **ERA5 as truth:** no bias correction offshore; ERA5 can underestimate the largest sea states and may not resolve tropical-cyclone cores.
-- **Nearshore simplifications:** stationary, single-peak, windless sea states (unless the energy run used `--wind`), each record sample scaled by its state's Hs and Te ratios; offshore wind unchanged; dry hours left out. Not checked against a nonstationary SWAN hindcast yet.
+- **Nearshore simplifications:** stationary, single-peak, windless sea states (unless the energy run used `--wind`), each record sample scaled by its state's Hs and Te ratios; offshore wind unchanged; hours in which the point is dry are left out, hours in which no waves reach it count as $H_s = 0$ (they pass period and direction limits). Only these `maps` hours pass: in an offshore or measured record a missing period or direction is missing data, also when $H_s = 0$, and with `--record` an hour whose record $H_s$ or period is 0 is left out (a 0 may mean "no data"). Not checked against a nonstationary SWAN hindcast yet.
 - **Coarse records:** a 3-hourly record (the usual wave-energy fetch) gives approximate window and stoppage lengths; fetch hourly for persistence.
 - **Not implemented:** water-level and under-keel limits, gust limits, vessel-motion criteria, forecast-based planning, sea-ice masking, future climate.
 

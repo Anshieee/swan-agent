@@ -1,10 +1,11 @@
 """Obstacles (breakwaters), diffraction and wave setup.
 
-Generator, request-builder, parser and reference-solution tests need no SWAN. Two small
-SWAN runs (a breakwater gap and setup on a beach, about 15 s together) run when a SWAN
+Generator, request-builder, parser and reference-solution tests need no SWAN. Small
+SWAN runs (a breakwater gap and setup on a beach) run when a SWAN
 executable is available. The full comparison with reference solutions is
 scripts/validate_coastal.py (docs/kb/coastal-structures.md).
 """
+import copy
 import json
 import math
 import os
@@ -165,6 +166,70 @@ def test_nest_in_nest(tmp_path):
     assert runs[2].spec["boundary"]["nest"]["file"] == "mid_fine.nst"
 
 
+SETUP_BEACH = {
+    "name": "beach", "domain": {"length": [700, 1000], "resolution": [5, 50]},
+    "bathymetry": {"slope": {"start": 10, "end": -4}},
+    "waves": {"hs": 1.5, "tp": 8, "dir": 270, "spread": 20, "sides": ["W"]},
+    "wind": {"speed": 10, "dir": 270}, "setup": True, "map": False,
+    "transects": [{"name": "T", "start": [0, 500], "end": [700, 500], "n": 140}],
+}
+
+
+@pytest.mark.parametrize("preset", ["coastal", "swell"])
+def test_setup_triad_presets(tmp_path, preset):
+    before = copy.deepcopy(RQ.PRESETS)
+    req = dict(SETUP_BEACH, physics=preset)
+    _, notes, deck = _spec(tmp_path, req)
+    assert "TRIAD LTA" in deck.splitlines()
+    assert any("TRIAD LTA" in n and "DCTA" in n for n in notes)
+    assert RQ.PRESETS == before
+    del req["setup"]
+    spec, notes, deck = _spec(tmp_path, req)
+    assert "TRIAD" in deck.splitlines()
+    assert not any("TRIAD LTA" in n for n in notes)
+    assert deck == generate(dict(spec, physics=before[preset]))[0]
+
+
+@pytest.mark.parametrize("triad, expected", [(True, "LTA"), ({"method": "LtA"}, "LTA"),
+                                              ({"method": "DcTa"}, "DCTA"), (False, None), (None, None)])
+def test_setup_triad_mapping(tmp_path, triad, expected):
+    ph = {"setup": True, "breaking": True}
+    if triad is not None:
+        ph["triad"] = triad
+    req = dict(SETUP_BEACH, physics=ph)
+    del req["setup"]
+    _, notes, deck = _spec(tmp_path, req)
+    assert [ln for ln in deck.splitlines() if ln.startswith("TRIAD")] == (
+        [f"TRIAD {expected}"] if expected else [])
+    assert ph.get("triad") == triad
+    if expected:
+        assert any(f"TRIAD {expected}" in n for n in notes)
+    if expected == "DCTA":
+        assert any("NaN" in n and "DCTA" in n for n in notes)
+
+
+@pytest.mark.parametrize("setup", [False, True])
+def test_setup_triad_per_grid(tmp_path, setup):
+    nest = {"name": "fine", "setup": not setup,
+            "domain": {"origin": [200, 200], "length": [200, 400], "resolution": 5}}
+    runs = RQ.build_runs(dict(SETUP_BEACH, setup=setup, nests=[nest]), tmp_path)
+    assert len(runs) == 2
+    for run, enabled in zip(runs, (setup, not setup)):
+        assert ("TRIAD LTA" if enabled else "TRIAD") in generate(run.spec)[0].splitlines()
+
+
+@pytest.mark.skipif(SKIP_SWAN, reason="no SWAN executable, or SWANAGENT_SKIP_SWAN=1")
+def test_setup_triad_flooded_beach(tmp_path):
+    from swanagent.pipeline import run_request
+    from swancheck.parsers import parse_table
+    folder = tmp_path / "beach"
+    result = run_request(SETUP_BEACH, folder)
+    assert result.status == "PASS", result.report_text()
+    assert "TRIAD LTA" in (folder / "report.txt").read_text(encoding="utf-8")
+    highest = np.nanmax(parse_table(folder / "beach_t.tab")["SETUP"])
+    assert np.isfinite(highest) and highest > 0
+
+
 def test_setup_request(tmp_path):
     req = {"name": "beach", "domain": {"length": [600, 400], "resolution": [10, 50]},
            "bathymetry": {"slope": {"start": 8, "end": -2}}, "waves": {"hs": 1, "tp": 8, "dir": 270},
@@ -225,6 +290,35 @@ def test_setup_run_matches_reference(tmp_path):
     hs_r, su_r = CO.bj_setup_1d(x, h, float(t["HS"][0]), 8, tm01=float(t["TM01"][0]))
     ok = np.isfinite(t["SETUP"]) & np.isfinite(su_r) & (h > 0.5)
     assert abs(np.nanmax(t["SETUP"][ok]) - np.nanmax(su_r[ok])) < 0.2 * np.nanmax(su_r[ok])
+
+
+BEACH = {"name": "beach", "domain": {"length": [600, 400], "resolution": [10, 50]},
+         "bathymetry": {"slope": {"start": 8, "end": -4}},
+         "waves": {"hs": 1.2, "tp": 8, "dir": 255, "spread": 20, "sides": ["W"]},
+         "physics": {"breaking": True, "switch_off": ["windgrowth", "quadrupl", "wcapping"]},
+         "setup": True, "points": [{"name": "P", "x": 300, "y": 200}]}
+
+
+def test_setup_threads_note():
+    import swan_runner as SR
+    assert "4 OpenMP threads" in SR.setup_threads_note("BREA\nSETUP\n", "4")
+    assert "all cores" in SR.setup_threads_note("SETUP 0.1\n", None)
+    assert SR.setup_threads_note("SETUP\n", "1") is None
+    assert SR.setup_threads_note("$ SETUP\nBREA\n", "4") is None
+
+
+@pytest.mark.skipif(SKIP_SWAN, reason="no SWAN executable, or SWANAGENT_SKIP_SWAN=1")
+def test_setup_same_on_one_and_several_threads(tmp_path):
+    # scripts/check_setup_openmp.py is the full check; a serial SWAN passes trivially
+    from swanagent.pipeline import run_request
+    one = run_request(BEACH, tmp_path / "t1", omp_threads=1)
+    four = run_request(BEACH, tmp_path / "t4", omp_threads=4)
+    assert one.status == four.status != "FAIL", one.report_text() + four.report_text()
+    for tab in ("beach_map.tab", "beach_pts.tab"):
+        a, b = ((tmp_path / d / tab).read_text() for d in ("t1", "t4"))
+        assert "Setup" in a and a == b
+    assert not any("OpenMP" in n for n in one.notes)
+    assert any("4 OpenMP threads" in n for n in four.notes)
 
 
 def test_obstacle_note_built_from_inputs_not_copied_text(tmp_path):
